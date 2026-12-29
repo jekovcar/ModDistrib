@@ -610,9 +610,9 @@ set ind=
 set /p "ind=Enter install index: "
 if "%ind%"=="" echo Not Entered Value & pause & goto mdex
 if %ind% equ +%ind% (
-set ind=%ind%
+    set ind=%ind%
 ) else (
-echo %ind% is NOT a digit.
+    echo %ind% is NOT a digit.
     goto mdex
 )
 
@@ -628,20 +628,24 @@ if %errorlevel% equ 0 (
 )
 powershell write-host -fore cyan Install.wim was mounted in %out%AIKMount '!'
 
-echo [2/8] Taking ownership and loading offline SOFTWARE and SYSTEM registries...
+echo [2/8] Loading offline SOFTWARE, SYSTEM, and DEFAULT user registries...
 takeown /f "%out%AIKMount\Windows\System32\config\SOFTWARE*" /a >nul 2>&1
 icacls "%out%AIKMount\Windows\System32\config\SOFTWARE*" /grant *S-1-5-32-544:F >nul 2>&1
-reg load HKLM\WimSoftware "%out%AIKMount\Windows\System32\config\SOFTWARE"
+reg load HKLM\WimSoftware "%out%AIKMount\Windows\System32\config\SOFTWARE" >nul 2>&1
 
 takeown /f "%out%AIKMount\Windows\System32\config\SYSTEM*" /a >nul 2>&1
 icacls "%out%AIKMount\Windows\System32\config\SYSTEM*" /grant *S-1-5-32-544:F >nul 2>&1
-reg load HKLM\WimSystem "%out%AIKMount\Windows\System32\config\SYSTEM"
+reg load HKLM\WimSystem "%out%AIKMount\Windows\System32\config\SYSTEM" >nul 2>&1
 
-echo [3/8] Unhiding Windows Defender CBS packages via PowerShell...
+takeown /f "%out%AIKMount\Users\Default\NTUSER.DAT*" /a >nul 2>&1
+icacls "%out%AIKMount\Users\Default\NTUSER.DAT*" /grant *S-1-5-32-544:F >nul 2>&1
+reg load HKLM\WimDefault "%out%AIKMount\Users\Default\NTUSER.DAT" >nul 2>&1
+
+echo [3/8] Unhiding Defender and AI CBS packages via PowerShell...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$sid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'); " ^
   "$base = 'HKLM:\WimSoftware\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages'; " ^
-  "$pkgs = Get-ChildItem $base | Where-Object { $_.PSChildName -like '*Windows-Defender*' }; " ^
+  "$pkgs = Get-ChildItem $base | Where-Object { $_.PSChildName -like '*Windows-Defender*' -or $_.PSChildName -like '*Windows-AI*' -or $_.PSChildName -like '*Copilot*' }; " ^
   "foreach ($p in $pkgs) { " ^
   "  $path = $p.PSPath; " ^
   "  $acl = Get-Acl $path; " ^
@@ -653,9 +657,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "  if (Test-Path \"$path\Owners\") { Remove-Item \"$path\Owners\" -Recurse -Force } " ^
   "}"
 
-echo [4/8] Disabling Windows Update services and policies in offline registry...
-:: Disable Windows Update (wuauserv), Update Orchestrator (UsoSvc), and Medic Service (WaaSMedicSvc)
-for %%s in (wuauserv UsoSvc WaaSMedicSvc) do (
+echo [4/8] Disabling Windows Update, AI, Copilot, Recall, and Telemetry in offline registry...
+:: Disable Windows Update (wuauserv, UsoSvc, WaaSMedicSvc) and Telemetry Services (DiagTrack, dmwappushservice)
+for %%s in (wuauserv UsoSvc WaaSMedicSvc DiagTrack dmwappushservice diagnosticshub.standardcollector.service) do (
     reg add "HKLM\WimSystem\ControlSet001\Services\%%s" /v "Start" /t REG_DWORD /d 4 /f >nul 2>&1
 )
 
@@ -663,24 +667,59 @@ for %%s in (wuauserv UsoSvc WaaSMedicSvc) do (
 reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\WindowsUpdate\AU" /v "NoAutoUpdate" /t REG_DWORD /d 1 /f >nul 2>&1
 reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\WindowsUpdate\AU" /v "AUOptions" /t REG_DWORD /d 1 /f >nul 2>&1
 
-echo [5/8] Unloading offline registries...
-reg unload HKLM\WimSoftware
-reg unload HKLM\WimSystem
+:: Disable Telemetry, Data Collection, Feedback, and Advertising ID
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\DataCollection" /v "AllowTelemetry" /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\DataCollection" /v "AllowDesktopAnalyticsProcessing" /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\DataCollection" /v "DoNotShowFeedbackNotifications" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\AdvertisingInfo" /v "DisabledByGroupPolicy" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\WimSoftware\Microsoft\Windows\CurrentVersion\Policies\DataCollection" /v "AllowTelemetry" /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "HKLM\WimDefault\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" /v "Enabled" /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "HKLM\WimDefault\Software\Microsoft\Windows\CurrentVersion\Privacy" /v "TailoredExperiencesWithDiagnosticDataEnabled" /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "HKLM\WimDefault\Software\Microsoft\Siuf\Rules" /v "NumberOfSIUFInPeriod" /t REG_DWORD /d 0 /f >nul 2>&1
 
-echo [6/8] Removing Windows Defender packages, UI app, and Update executables...
-for /f "tokens=4" %%i in ('dism /image:"%out%AIKMount" /get-packages ^| findstr /i "Windows-Defender"') do (
+:: Disable and hide Windows Copilot (Machine & Default User)
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\WindowsCopilot" /v "TurnOffWindowsCopilot" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\WimDefault\Software\Policies\Microsoft\Windows\WindowsCopilot" /v "TurnOffWindowsCopilot" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\WimDefault\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /v "ShowCopilotButton" /t REG_DWORD /d 0 /f >nul 2>&1
+
+:: Block Windows Recall, Click to Do, and AI Data Analysis (Machine & Default User)
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\WindowsAI" /v "AllowRecallEnablement" /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\WindowsAI" /v "DisableAIDataAnalysis" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\WindowsAI" /v "DisableClickToDo" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\WimDefault\Software\Policies\Microsoft\Windows\WindowsAI" /v "DisableAIDataAnalysis" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\WimDefault\Software\Policies\Microsoft\Windows\WindowsAI" /v "DisableClickToDo" /t REG_DWORD /d 1 /f >nul 2>&1
+
+:: Disable AI features in Paint, Notepad, and Edge
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\Paint" /v "DisableImageCreator" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\Paint" /v "DisableCocreator" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\Paint" /v "DisableGenerativeFill" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\WimSoftware\Policies\WindowsNotepad" /v "DisableAIFeatures" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\WimSoftware\Policies\Microsoft\Edge" /v "HubsSidebarEnabled" /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "HKLM\WimSoftware\Policies\Microsoft\Edge" /v "CopilotCDPPageContext" /t REG_DWORD /d 0 /f >nul 2>&1
+
+echo [5/8] Unloading offline registries...
+reg unload HKLM\WimDefault >nul 2>&1
+reg unload HKLM\WimSoftware >nul 2>&1
+reg unload HKLM\WimSystem >nul 2>&1
+
+echo [6/8] Removing Defender, AI, Copilot, Recall, and neutralizing Update/Telemetry executables...
+for /f "tokens=4" %%i in ('dism /image:"%out%AIKMount" /get-packages ^| findstr /i "Windows-Defender Windows-AI Copilot"') do (
     echo Removing package: %%i
     dism /image:"%out%AIKMount" /remove-package /packagename:%%i >nul 2>&1
 )
 
-:: Remove modern Windows Security app (SecHealthUI) if present
-for /f "tokens=3" %%a in ('dism /image:"%out%AIKMount" /Get-ProvisionedAppxPackages ^| findstr /i "SecHealthUI"') do (
+:: Disable Windows Recall optional feature
+echo Disabling Recall feature...
+dism /image:"%out%AIKMount" /Disable-Feature /FeatureName:Recall /Remove >nul 2>&1
+
+:: Remove Windows Security (SecHealthUI), Copilot, and AI AppX packages if present
+for /f "tokens=3" %%a in ('dism /image:"%out%AIKMount" /Get-ProvisionedAppxPackages ^| findstr /i "SecHealthUI Copilot Windows.Ai BingSearch"') do (
     echo Removing Appx: %%a
     dism /image:"%out%AIKMount" /Remove-ProvisionedAppxPackage /PackageName:%%a >nul 2>&1
 )
 
-:: Neutralize UsoClient.exe and WaaSMedicAgent.exe so Windows cannot re-enable updates
-for %%f in (UsoClient.exe WaaSMedicAgent.exe) do (
+:: Neutralize Update and Telemetry executables so Windows cannot re-enable them
+for %%f in (UsoClient.exe WaaSMedicAgent.exe CompatTelRunner.exe DeviceCensus.exe) do (
     if exist "%out%AIKMount\Windows\System32\%%f" (
         takeown /f "%out%AIKMount\Windows\System32\%%f" /a >nul 2>&1
         icacls "%out%AIKMount\Windows\System32\%%f" /grant *S-1-5-32-544:F >nul 2>&1
@@ -690,14 +729,14 @@ for %%f in (UsoClient.exe WaaSMedicAgent.exe) do (
 
 echo [7/8] Saving changes and unmounting WIM image...
 dism /unmount-wim /mountdir:"%out%AIKMount" /commit
-if %errorLevel% neq 0 (
-    echo [ERROR] Failed to commit and unmount WIM image.
-    pause
-    exit /b 1
+if %errorlevel% equ 0 (
+    echo [8/8] Finalizing...
+    If exist "%out%AIKMount" RMDIR /S /Q "%out%AIKMount" >nul 2>&1
+    powershell write-host -fore green "Process completed successfully for Index: %ind%!"
+) else (
+    powershell write-host -fore red "Error: Failed to unmount and save changes for Index: %ind%!"
 )
-If exist "%out%AIKMount" RMDIR /S /Q "%out%AIKMount" >nul 2>&1
-echo.
-echo [DONE] Process completed!
+pause
 goto inf
 
 :ext
