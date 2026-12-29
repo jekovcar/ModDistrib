@@ -31,6 +31,7 @@
 <br>22. Add an option apply unattend.xml to image(install.wim) and validate xml structure error
 <br>23. Add an option apply autounattend.xml to Distributive and validate xml structure error
 <br>24. Add the ability to create a dual-boot ISO image based on two distributions(MSDN/upd) of the same version and in two languages.
+<br>25. Add an options to remove Windows Defender and Windows Update.
 
 # Reference
 <p2>Function build ISO file [MSDN libr](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/oscdimg-command-line-options?view=windows-11)
