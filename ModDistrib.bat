@@ -1,5 +1,5 @@
 @echo off
-set "CURRENT_VER=0.9.5"
+set "CURRENT_VER=0.9.6"
 for /f "delims=" %%i in ('powershell -NoProfile -Command "(Invoke-RestMethod -Uri 'https://api.github.com/repos/jekovcar/ModDistrib/releases/latest').tag_name" 2^>nul') do (
     set "LATEST_RELEASE=%%i")
 if "%LATEST_RELEASE%"=="" set "LATEST_RELEASE=OFFLINE"
@@ -202,11 +202,11 @@ echo.
 :sel
 echo.----------------------------------Menu------------------------------------
 powershell write-host -fore darkgray 'Mount Distr(M) for Extract "&" Replace components'
-@echo Mod Distr(M), Exp/Imp/Ren Distr(E), Remove index Distr(R), Export ESD^>WIM(S)
-@echo BypassTPM(P),BypassNRO(F),Add Autounattend(A),Convert Wim^>ESD(C),Info Distr(I)
-@echo Make Iso(N), Upd/Mod Install(U), Upd/Mod Boot(W), Dual-Boot Iso(L), Back(B)?
+@echo Mod Distr(M), Exp/Imp/Ren Distr(E), Remove index Distr(R), Export ESD^>WIM(S), Info Distr(I)
+@echo BypassTPM(P),BypassNRO(F),Rem Defender and Update(D),Add Autounattend(A),Convert Wim^>ESD(C)
+@echo Make Iso(N), Upd/Mod Install Wim(U), Upd/Mod Boot Wim(W), Dual-Boot Iso(L), Back(B)?
 SET choice=
-SET /p choice=Pls, enter M/E/R/S/P/F/A/C/I/N/U/W/L/B: 
+SET /p choice=Pls, enter M/E/R/S/P/F/D/A/C/I/N/U/W/L/B: 
 IF NOT '%choice%'=='' SET choice=%choice:~0,1%
 IF /i '%choice%'=='M' goto ext
 IF /i '%choice%'=='E' goto por
@@ -214,6 +214,7 @@ IF /i '%choice%'=='R' goto del
 IF /i '%choice%'=='S' goto esd
 IF /i '%choice%'=='P' goto bpres
 IF /i '%choice%'=='F' goto bpnro
+IF /i '%choice%'=='d' goto exd
 IF /i '%choice%'=='A' goto anat
 IF /i '%choice%'=='C' goto con
 IF /i '%choice%'=='I' goto det
@@ -602,6 +603,103 @@ IF "%duat%"=="1" ( set "duat=" & goto isod )
 IF DEFINED axml ( set "axml=" & goto sel )
 goto iex
 
+:exd
+echo ----------Mount image of index-------------
+:mdex
+set ind=
+set /p "ind=Enter install index: "
+if "%ind%"=="" echo Not Entered Value & pause & goto mdex
+if %ind% equ +%ind% (
+set ind=%ind%
+) else (
+echo %ind% is NOT a digit.
+    goto mdex
+)
+
+dism /Get-ImageInfo /ImageFile:"%Fullpath%\sources\Install.wim" /Index:%ind% >nul 2>&1
+if %errorlevel% equ 0 (
+    If not exist "%out%AIKMount" mkdir "%out%AIKMount"
+    dism /mount-wim /wimfile:"%Fullpath%\sources\Install.wim" /index:%ind% /mountdir:"%out%AIKMount"
+) else (
+    powershell write-host -fore red Entered Index':'%ind% does not exist in the specified image file.
+    echo To enter other Index
+    pause
+    goto mdex
+)
+powershell write-host -fore cyan Install.wim was mounted in %out%AIKMount '!'
+
+echo [2/8] Taking ownership and loading offline SOFTWARE and SYSTEM registries...
+takeown /f "%out%AIKMount\Windows\System32\config\SOFTWARE*" /a >nul 2>&1
+icacls "%out%AIKMount\Windows\System32\config\SOFTWARE*" /grant *S-1-5-32-544:F >nul 2>&1
+reg load HKLM\WimSoftware "%out%AIKMount\Windows\System32\config\SOFTWARE"
+
+takeown /f "%out%AIKMount\Windows\System32\config\SYSTEM*" /a >nul 2>&1
+icacls "%out%AIKMount\Windows\System32\config\SYSTEM*" /grant *S-1-5-32-544:F >nul 2>&1
+reg load HKLM\WimSystem "%out%AIKMount\Windows\System32\config\SYSTEM"
+
+echo [3/8] Unhiding Windows Defender CBS packages via PowerShell...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$sid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'); " ^
+  "$base = 'HKLM:\WimSoftware\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages'; " ^
+  "$pkgs = Get-ChildItem $base | Where-Object { $_.PSChildName -like '*Windows-Defender*' }; " ^
+  "foreach ($p in $pkgs) { " ^
+  "  $path = $p.PSPath; " ^
+  "  $acl = Get-Acl $path; " ^
+  "  $acl.SetOwner($sid); " ^
+  "  $rule = New-Object System.Security.AccessControl.RegistryAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); " ^
+  "  $acl.SetAccessRule($rule); " ^
+  "  Set-Acl $path $acl; " ^
+  "  Set-ItemProperty -Path $path -Name 'Visibility' -Value 1 -Type DWord -Force; " ^
+  "  if (Test-Path \"$path\Owners\") { Remove-Item \"$path\Owners\" -Recurse -Force } " ^
+  "}"
+
+echo [4/8] Disabling Windows Update services and policies in offline registry...
+:: Disable Windows Update (wuauserv), Update Orchestrator (UsoSvc), and Medic Service (WaaSMedicSvc)
+for %%s in (wuauserv UsoSvc WaaSMedicSvc) do (
+    reg add "HKLM\WimSystem\ControlSet001\Services\%%s" /v "Start" /t REG_DWORD /d 4 /f >nul 2>&1
+)
+
+:: Apply Group Policy to disable Automatic Updates
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\WindowsUpdate\AU" /v "NoAutoUpdate" /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\WimSoftware\Policies\Microsoft\Windows\WindowsUpdate\AU" /v "AUOptions" /t REG_DWORD /d 1 /f >nul 2>&1
+
+echo [5/8] Unloading offline registries...
+reg unload HKLM\WimSoftware
+reg unload HKLM\WimSystem
+
+echo [6/8] Removing Windows Defender packages, UI app, and Update executables...
+for /f "tokens=4" %%i in ('dism /image:"%out%AIKMount" /get-packages ^| findstr /i "Windows-Defender"') do (
+    echo Removing package: %%i
+    dism /image:"%out%AIKMount" /remove-package /packagename:%%i >nul 2>&1
+)
+
+:: Remove modern Windows Security app (SecHealthUI) if present
+for /f "tokens=3" %%a in ('dism /image:"%out%AIKMount" /Get-ProvisionedAppxPackages ^| findstr /i "SecHealthUI"') do (
+    echo Removing Appx: %%a
+    dism /image:"%out%AIKMount" /Remove-ProvisionedAppxPackage /PackageName:%%a >nul 2>&1
+)
+
+:: Neutralize UsoClient.exe and WaaSMedicAgent.exe so Windows cannot re-enable updates
+for %%f in (UsoClient.exe WaaSMedicAgent.exe) do (
+    if exist "%out%AIKMount\Windows\System32\%%f" (
+        takeown /f "%out%AIKMount\Windows\System32\%%f" /a >nul 2>&1
+        icacls "%out%AIKMount\Windows\System32\%%f" /grant *S-1-5-32-544:F >nul 2>&1
+        ren "%out%AIKMount\Windows\System32\%%f" "%%f.bak" >nul 2>&1
+    )
+)
+
+echo [7/8] Saving changes and unmounting WIM image...
+dism /unmount-wim /mountdir:"%out%AIKMount" /commit
+if %errorLevel% neq 0 (
+    echo [ERROR] Failed to commit and unmount WIM image.
+    pause
+    exit /b 1
+)
+If exist "%out%AIKMount" RMDIR /S /Q "%out%AIKMount" >nul 2>&1
+echo.
+echo [DONE] Process completed!
+goto inf
+
 :ext
 echo ----------Mount image of index-------------
 :mdex
@@ -641,14 +739,15 @@ IF NOT DEFINED kern (
     ECHO NOT Choiced Kernel32.dll to import
 ) ELSE (
 echo Choiced Kernel32.dll will replace
-takeown /f "%out%AIKMount\windows\system32\LogFiles\WMI\RtBackup" > nul & icacls "%out%AIKMount\windows\system32\LogFiles\WMI\RtBackup" /grant Administrators:rx > nul
-if exist "%out%AIKMount\windows\system32\WebThreatDefSvc" takeown /f "%out%AIKMount\windows\system32\WebThreatDefSvc" > nul & icacls "%out%AIKMount\windows\system32\WebThreatDefSvc" /grant Administrators:rx > nul
-takeown /f "%out%AIKMount\windows\system32\kernel32.dll" > nul & icacls "%out%AIKMount\windows\system32\kernel32.dll" /grant Administrators:F /t > nul
+takeown /f "%out%AIKMount\Windows\System32\LogFiles\WMI\RtBackup" /a /r /d y >nul 2>&1
+icacls "%out%AIKMount\Windows\System32\LogFiles\WMI\RtBackup" /grant *S-1-5-32-544:F /t /c /q >nul 2>&1
+if exist "%out%AIKMount\windows\system32\WebThreatDefSvc" takeown /f "%out%AIKMount\windows\system32\WebThreatDefSvc" > nul & icacls "%out%AIKMount\windows\system32\WebThreatDefSvc" /grant *S-1-5-32-544:F >nul 2>&1
+takeown /f "%out%AIKMount\windows\system32\kernel32.dll" > nul & icacls "%out%AIKMount\windows\system32\kernel32.dll" /grant *S-1-5-32-544:F >nul 2>&1
 move "%out%AIKMount\windows\system32\kernel32.dll" "%out%AIKMount\windows\system32\kernel32.dll.ax"
 xcopy /S /-I /Q /Y "%kern%" "%out%AIKMount\windows\system32"
 powershell write-host -fore yellow Choiced Kernel32.dll was replaced Successfully
 )
-takeown /f "%out%AIKMount\windows\system32\config\software" > nul & icacls "%out%AIKMount\windows\system32\config\software" /grant Administrators:F /t > nul
+takeown /f "%out%AIKMount\windows\system32\config\software" > nul & icacls "%out%AIKMount\windows\system32\config\software" /grant *S-1-5-32-544:F >nul 2>&1
 reg load HKLM\WimRegistry "%out%AIKMount\windows\system32\config\software"
 powershell write-host -fore darkgray .....................................
 Echo Registry was loaded WimRegistry !
@@ -1092,35 +1191,51 @@ set "FOUND="
 for /f "tokens=1,2 delims=: " %%A in ('dism /get-wiminfo /wimfile:"%Fullpath%\sources\boot.wim" ^| findstr /i "Index"') do (
     if /i "%%A"=="Index" if "%%B"=="%TARGET%" set FOUND=1
 )
+
 if not defined FOUND (
-powershell write-host -fore darkyellow Does NOT contain '''Microsoft Windows Setup''' to bypass
-    pause & goto inf
+    powershell -NoProfile -Command "Write-Host 'Does NOT contain Microsoft Windows Setup (Index 2) to bypass' -ForegroundColor DarkYellow"
+    pause
+    goto inf
 ) else (
-If not exist "%out%AIKMount" mkdir "%out%AIKMount"
-dism /mount-wim /wimfile:"%Fullpath%\sources\boot.wim" /index:2 /mountdir:"%out%AIKMount"
-powershell write-host -fore cyan Install.wim was mounted in %out%AIKMount '!'
+    if not exist "%out%AIKMount" mkdir "%out%AIKMount"
+    dism /mount-wim /wimfile:"%Fullpath%\sources\boot.wim" /index:%TARGET% /mountdir:"%out%AIKMount"
+    powershell -NoProfile -Command "Write-Host 'boot.wim (Index %TARGET%) was mounted in %out%AIKMount !' -ForegroundColor Cyan"
 
-takeown /f "%out%AIKMount\windows\system32\config\system" > nul & icacls "%out%AIKMount\windows\system32\config\system" /grant Administrators:F /t > nul
-powershell write-host -fore darkgray .....................................
-reg load HKLM\WimRegistry "%out%AIKMount\windows\system32\config\system" && powershell write-host -fore darkgray Load WimRegistry
+    :: Grant permissions on SYSTEM and its .LOG1/.LOG2 files (works on all languages)
+    takeown /f "%out%AIKMount\Windows\System32\config\system*" /a >nul 2>&1
+    icacls "%out%AIKMount\Windows\System32\config\system*" /grant *S-1-5-32-544:F >nul 2>&1
+    powershell -NoProfile -Command "Write-Host '.....................................' -ForegroundColor DarkGray"
 
-reg add "HKLM\WimRegistry\SYSTEM\Setup\LabConfig" /v BypassTPMCheck /t REG_DWORD /d 1 /f && powershell write-host -fore green BypassTPMCheck
-reg add "HKLM\WimRegistry\SYSTEM\Setup\LabConfig" /v BypassSecureBootCheck /t REG_DWORD /d 1 /f && powershell write-host -fore green BypassSecureBootCheck
-reg add "HKLM\WimRegistry\SYSTEM\Setup\LabConfig" /v BypassRAMCheck /t REG_DWORD /d 1 /f && powershell write-host -fore green BypassRAMCheck
-reg add "HKLM\WimRegistry\SYSTEM\Setup\LabConfig" /v BypassCPUCheck /t REG_DWORD /d 1 /f && powershell write-host -fore green BypassCPUCheck
-reg add "HKLM\WimRegistry\SYSTEM\Setup\LabConfig" /v "BypassDiskCheck" /t REG_DWORD /d "1" /f && powershell write-host -fore green BypassDiskCheck
-reg add "HKLM\WimRegistry\SYSTEM\Setup\LabConfig" /v "BypassStorageCheck" /t REG_DWORD /d "1" /f && powershell write-host -fore green BypassStorageCheck
+    reg load HKLM\WimRegistry "%out%AIKMount\Windows\System32\config\system"
+    if %errorLevel% neq 0 (
+        powershell -NoProfile -Command "Write-Host 'ERROR: Failed to load WimRegistry!' -ForegroundColor Red"
+        dism /unmount-wim /mountdir:"%out%AIKMount" /discard
+        pause
+        exit /b 1
+    )
+    powershell -NoProfile -Command "Write-Host 'Load WimRegistry' -ForegroundColor DarkGray"
 
-reg unload HKLM\WimRegistry && powershell write-host -fore darkgray Unload WimRegistry
-powershell write-host -fore yellow Install requirements was bypassed.
-dism /unmount-wim /mountdir:"%out%AIKMount" /commit
+    :: TPM / Hardware Requirement Bypasses (Note: NO \SYSTEM in the path!)
+    reg add "HKLM\WimRegistry\Setup\LabConfig" /v "BypassTPMCheck" /t REG_DWORD /d 1 /f >nul && powershell -NoProfile -Command "Write-Host 'BypassTPMCheck' -ForegroundColor Green"
+    reg add "HKLM\WimRegistry\Setup\LabConfig" /v "BypassSecureBootCheck" /t REG_DWORD /d 1 /f >nul && powershell -NoProfile -Command "Write-Host 'BypassSecureBootCheck' -ForegroundColor Green"
+    reg add "HKLM\WimRegistry\Setup\LabConfig" /v "BypassRAMCheck" /t REG_DWORD /d 1 /f >nul && powershell -NoProfile -Command "Write-Host 'BypassRAMCheck' -ForegroundColor Green"
+    reg add "HKLM\WimRegistry\Setup\LabConfig" /v "BypassCPUCheck" /t REG_DWORD /d 1 /f >nul && powershell -NoProfile -Command "Write-Host 'BypassCPUCheck' -ForegroundColor Green"
+    reg add "HKLM\WimRegistry\Setup\LabConfig" /v "BypassDiskCheck" /t REG_DWORD /d 1 /f >nul && powershell -NoProfile -Command "Write-Host 'BypassDiskCheck' -ForegroundColor Green"
+    reg add "HKLM\WimRegistry\Setup\LabConfig" /v "BypassStorageCheck" /t REG_DWORD /d 1 /f >nul && powershell -NoProfile -Command "Write-Host 'BypassStorageCheck' -ForegroundColor Green"
+
+    reg unload HKLM\WimRegistry && powershell -NoProfile -Command "Write-Host 'Unload WimRegistry' -ForegroundColor DarkGray"
+    powershell -NoProfile -Command "Write-Host 'Install requirements were bypassed.' -ForegroundColor Yellow"
+
+    dism /unmount-wim /mountdir:"%out%AIKMount" /commit
+)
+
 )
 If exist "%out%AIKMount" RMDIR /S /Q "%out%AIKMount"
 powershell write-host -fore cyan boot.wim was unmounted '!'
 goto inf
 
 :bpnro
-echo ----------Bypass-install Internet Requirement-------------
+echo ----------Bypass-install account and Internet Requirement-------------
 :ndex
 set ind=
 set /p "ind=Enter install index: "
@@ -1134,20 +1249,75 @@ echo %ind% is NOT a digit.
 
 If not exist "%out%AIKMount" mkdir "%out%AIKMount"
 dism /mount-wim /wimfile:"%Fullpath%\sources\install.wim" /index:%ind% /mountdir:"%out%AIKMount"
-powershell write-host -fore cyan Install.wim was mounted in %out%AIKMount '!'
+if %errorLevel% neq 0 (
+    powershell -NoProfile -Command "Write-Host 'ERROR: Failed to mount install.wim!' -ForegroundColor Red"
+    pause
+    exit /b 1
+)
+powershell -NoProfile -Command "Write-Host 'Install.wim was mounted in %out%AIKMount !' -ForegroundColor Cyan"
 
-takeown /f "%out%AIKMount\windows\system32\config\software" > nul & icacls "%out%AIKMount\windows\system32\config\software" /grant Administrators:F /t > nul
-powershell write-host -fore darkgray .....................................
-reg load HKLM\WimRegistry "%out%AIKMount\windows\system32\config\software" && powershell write-host -fore darkgray Load WimRegistry
+:: 1. Grant permissions on SOFTWARE and its .LOG1/.LOG2 files (works on all languages)
+takeown /f "%out%AIKMount\Windows\System32\config\SOFTWARE*" /a >nul 2>&1
+icacls "%out%AIKMount\Windows\System32\config\SOFTWARE*" /grant *S-1-5-32-544:F >nul 2>&1
+powershell -NoProfile -Command "Write-Host '.....................................' -ForegroundColor DarkGray"
 
-reg add "HKLM\WimRegistry\Microsoft\Windows\CurrentVersion\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f && powershell write-host -fore green Bypass No Wi-Fi
-reg add "HKLM\WimRegistry\Microsoft\Windows\CurrentVersion\OOBE" /v "BypassNROGatherOptions" /t REG_DWORD /d "1" /f && powershell write-host -fore green Bypass local Account
-reg add "HKLM\WimRegistry\Policies\Microsoft\Windows\OOBE" /v "DisablePrivacyExperience" /t REG_DWORD /d "1" /f&& powershell write-host -fore green Enable Local Account Creation
-reg add "HKLM\WimRegistry\Policies\Microsoft\Windows\WindowsUpdate\AU" /v NoAutoUpdate /t REG_DWORD /d 1 /f && powershell write-host -fore green Bypass No AutoUpdate
+reg load HKLM\WimRegistry "%out%AIKMount\Windows\System32\config\SOFTWARE"
+if %errorLevel% neq 0 (
+    powershell -NoProfile -Command "Write-Host 'ERROR: Failed to load WimRegistry!' -ForegroundColor Red"
+    dism /unmount-wim /mountdir:"%out%AIKMount" /discard
+    pause
+    exit /b 1
+)
+powershell -NoProfile -Command "Write-Host 'Load WimRegistry' -ForegroundColor DarkGray"
 
-reg unload HKLM\WimRegistry && powershell write-host -fore darkgray Unload WimRegistry
-powershell write-host -fore yellow Install restictions was bypassed.
+:: Universal OOBE Tweaks (Win10 22H2 + Win11 26H2)
+reg add "HKLM\WimRegistry\Microsoft\Windows\CurrentVersion\OOBE" /v "BypassNRO" /t REG_DWORD /d 1 /f >nul && powershell -NoProfile -Command "Write-Host 'Bypass No Wi-Fi (Win11)' -ForegroundColor Green"
+reg add "HKLM\WimRegistry\Microsoft\Windows\CurrentVersion\OOBE" /v "HideOnlineAccountScreens" /t REG_DWORD /d 1 /f >nul && powershell -NoProfile -Command "Write-Host 'Hide Online Account Screens (Win10/11)' -ForegroundColor Green"
+reg add "HKLM\WimRegistry\Microsoft\Windows\CurrentVersion\OOBE" /v "PrivacyConsentStatus" /t REG_DWORD /d 1 /f >nul
+reg add "HKLM\WimRegistry\Policies\Microsoft\Windows\OOBE" /v "DisablePrivacyExperience" /t REG_DWORD /d 1 /f >nul && powershell -NoProfile -Command "Write-Host 'Disable Privacy Experience (Win10/11)' -ForegroundColor Green"
+
+:: Disable Automatic Windows Updates
+reg add "HKLM\WimRegistry\Policies\Microsoft\Windows\WindowsUpdate\AU" /v "NoAutoUpdate" /t REG_DWORD /d 1 /f >nul && powershell -NoProfile -Command "Write-Host 'Bypass No AutoUpdate' -ForegroundColor Green"
+
+reg unload HKLM\WimRegistry && powershell -NoProfile -Command "Write-Host 'Unload WimRegistry' -ForegroundColor DarkGray"
+
+:: 2. Default User Hive Fix (Prevents OOBESETTINGS crash on Win10 19045.6456)
+takeown /f "%out%AIKMount\Users\Default\NTUSER.DAT*" /a >nul 2>&1
+icacls "%out%AIKMount\Users\Default\NTUSER.DAT*" /grant *S-1-5-32-544:F >nul 2>&1
+
+reg load HKLM\WimDefault "%out%AIKMount\Users\Default\NTUSER.DAT"
+if %errorLevel% equ 0 (
+    reg add "HKLM\WimDefault\Software\Microsoft\Windows\CurrentVersion\Privacy" /v "TailoredExperiencesWithDiagnosticDataEnabled" /t REG_DWORD /d 0 /f >nul
+    reg add "HKLM\WimDefault\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" /v "Enabled" /t REG_DWORD /d 0 /f >nul
+    reg add "HKLM\WimDefault\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy" /v "HasAccepted" /t REG_DWORD /d 0 /f >nul
+    reg add "HKLM\WimDefault\Software\Microsoft\InputPersonalization" /v "RestrictImplicitInkCollection" /t REG_DWORD /d 1 /f >nul
+    reg add "HKLM\WimDefault\Software\Microsoft\InputPersonalization" /v "RestrictImplicitTextCollection" /t REG_DWORD /d 1 /f >nul
+    reg unload HKLM\WimDefault >nul
+    powershell -NoProfile -Command "Write-Host 'OOBESETTINGS Default User Fix Applied (Win10)' -ForegroundColor Green"
+)
+
+:: 3. Inject Panther\unattend.xml (Bulletproof MSA & Privacy Skip for Win11 26H2 + Win10)
+if not exist "%out%AIKMount\Windows\Panther" mkdir "%out%AIKMount\Windows\Panther"
+(
+echo ^<?xml version="1.0" encoding="utf-8"?^>
+echo ^<unattend xmlns="urn:schemas-microsoft-com:unattend"^>
+echo   ^<settings pass="oobeSystem"^>
+echo     ^<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://microsoft.com"^>
+echo       ^<OOBE^>
+echo         ^<HideOnlineAccountScreens^>true^</HideOnlineAccountScreens^>
+echo         ^<HideEULAPage^>true^</HideEULAPage^>
+echo         ^<HideOEMRegistrationScreen^>true^</HideOEMRegistrationScreen^>
+echo         ^<ProtectYourPC^>3^</ProtectYourPC^>
+echo       ^</OOBE^>
+echo     ^</component^>
+echo   ^</settings^>
+echo ^</unattend^>
+) > "%out%AIKMount\Windows\Panther\unattend.xml"
+powershell -NoProfile -Command "Write-Host 'Injected Panther\unattend.xml' -ForegroundColor Green"
+
+powershell -NoProfile -Command "Write-Host 'Installation tweaks were applied.' -ForegroundColor Yellow"
 dism /unmount-wim /mountdir:"%out%AIKMount" /commit
+
 If exist "%out%AIKMount" RMDIR /S /Q "%out%AIKMount"
 powershell write-host -fore cyan boot.wim was unmounted '!'
 goto inf
